@@ -1,375 +1,279 @@
-#include "dpra_stock/client.hpp"
+#include "dpra_market/client.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
-#include <ctime>
-#include <mutex>
-#include <sstream>
-#include <string_view>
-#include <vector>
+#include <regex>
+#include <stdexcept>
+#include <thread>
 
-namespace dpra_stock {
+#include "dpra_market/bot.hpp"
+
+namespace dpra {
 namespace {
 
-constexpr int kMaxHistoryHours = 24 * 366;
-constexpr long kDefaultTimeoutMs = 15'000;
+const char* KEY_HELP = "Make one on the site's /games/market/bots page.";
 
-HttpResponse curlTransport(const HttpRequest& request) {
-  static std::once_flag initialized;
-  std::call_once(initialized, [] {
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-      throw DpraStockError("Unable to initialize libcurl");
-    }
-  });
-
-  CURL* handle = curl_easy_init();
-  if (!handle) throw DpraStockError("Unable to create a Supabase HTTP request");
-
-  std::string response_body;
-  curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, ("apikey: " + request.anon_key).c_str());
-  headers =
-      curl_slist_append(headers, ("Authorization: Bearer " + request.access_token).c_str());
-  headers = curl_slist_append(headers, "Accept: application/json");
-  if (!request.body.empty()) {
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-  }
-
-  curl_easy_setopt(handle, CURLOPT_URL, request.url.c_str());
-  curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, request.method.c_str());
-  curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers);
-  curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, request.timeout_ms);
-  curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION,
-                   +[](char* data, std::size_t size, std::size_t count, void* output) {
-                     static_cast<std::string*>(output)->append(data, size * count);
-                     return size * count;
-                   });
-  curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response_body);
-  if (!request.body.empty()) {
-    curl_easy_setopt(handle, CURLOPT_POSTFIELDS, request.body.c_str());
-    curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE, request.body.size());
-  }
-
-  const CURLcode result = curl_easy_perform(handle);
-  long status = 0;
-  curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-  const std::string transport_error = curl_easy_strerror(result);
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(handle);
-  if (result != CURLE_OK) {
-    throw DpraStockError("Supabase request failed: " + transport_error);
-  }
-  return {status, "HTTP status " + std::to_string(status), std::move(response_body)};
+std::string trim(const std::string& text) {
+  const auto begin = std::find_if_not(text.begin(), text.end(), [](unsigned char c) { return std::isspace(c); });
+  const auto end = std::find_if_not(text.rbegin(), text.rend(), [](unsigned char c) { return std::isspace(c); }).base();
+  return begin < end ? std::string(begin, end) : std::string();
 }
 
-std::string environmentValue(const char* name) {
+bool valid_key(const std::string& key) {
+  if (key.size() != 69 || key.compare(0, 5, "dpra_") != 0) return false;
+  return std::all_of(key.begin() + 5, key.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+std::string env(const char* name) {
   const char* value = std::getenv(name);
-  return value == nullptr ? std::string{} : std::string(value);
+  return value == nullptr ? std::string() : std::string(value);
 }
 
-std::string normalizeSymbol(const std::string& symbol) {
-  std::string normalized = symbol;
-  const auto first = std::find_if_not(normalized.begin(), normalized.end(),
-                                      [](unsigned char ch) { return std::isspace(ch); });
-  const auto last = std::find_if_not(normalized.rbegin(), normalized.rend(),
-                                     [](unsigned char ch) { return std::isspace(ch); })
-                        .base();
-  normalized = first < last ? std::string(first, last) : std::string{};
-  std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                 [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-  if (normalized.size() < 3 || normalized.size() > 5 ||
-      !std::all_of(normalized.begin(), normalized.end(), [](unsigned char ch) {
-        return std::isalnum(ch) != 0;
-      })) {
-    throw std::invalid_argument("symbol must contain 3 to 5 letters or digits");
-  }
-  return normalized;
-}
-
-void validateLimit(int value, int maximum, const std::string& name) {
-  if (value < 1 || value > maximum) {
-    throw std::out_of_range(name + " must be an integer from 1 to " +
-                            std::to_string(maximum));
-  }
-}
-
-std::string base64UrlDecode(const std::string& input) {
-  static constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  std::string output;
-  int value = 0;
-  int bits = -8;
-  for (const unsigned char ch : input) {
-    const auto index = alphabet.find(static_cast<char>(ch));
-    if (index == std::string_view::npos) break;
-    value = (value << 6) | static_cast<int>(index);
-    bits += 6;
-    if (bits >= 0) {
-      output.push_back(static_cast<char>((value >> bits) & 0xFF));
-      bits -= 8;
-    }
-  }
-  return output;
-}
-
-std::optional<std::int64_t> tokenExpiration(const std::string& token) {
-  const auto first_dot = token.find('.');
-  if (first_dot == std::string::npos) return std::nullopt;
-  const auto second_dot = token.find('.', first_dot + 1);
-  if (second_dot == std::string::npos) return std::nullopt;
-  try {
-    const Json payload = Json::parse(base64UrlDecode(
-        token.substr(first_dot + 1, second_dot - first_dot - 1)));
-    if (payload.contains("exp") && payload["exp"].is_number()) {
-      return payload["exp"].get<std::int64_t>();
-    }
-  } catch (const Json::exception&) {
-  }
-  return std::nullopt;
-}
-
-std::string jsonStringField(const Json& value, const char* key) {
-  if (!value.is_object() || !value.contains(key) || value[key].is_null()) return {};
-  if (value[key].is_string()) return value[key].get<std::string>();
-  return value[key].dump();
-}
-
-std::string errorMessage(const Json& payload, const std::string& status_text, long status) {
-  for (const char* key : {"message", "msg", "error_description", "error"}) {
-    const auto message = jsonStringField(payload, key);
-    if (!message.empty()) return message;
-  }
-  return status_text.empty() ? "Supabase request failed with status " + std::to_string(status)
-                             : status_text;
-}
-
-std::string encodeQuery(const std::string& value) {
-  static constexpr char hex[] = "0123456789ABCDEF";
-  std::string encoded;
-  for (const unsigned char ch : value) {
-    if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
-      encoded.push_back(static_cast<char>(ch));
-    } else {
-      encoded.push_back('%');
-      encoded.push_back(hex[ch >> 4]);
-      encoded.push_back(hex[ch & 0x0F]);
-    }
-  }
-  return encoded;
+std::optional<double> parse_retry_after(const std::map<std::string, std::string>& headers) {
+  const auto found = headers.find("retry-after");
+  if (found == headers.end()) return std::nullopt;
+  char* end = nullptr;
+  const std::string text = trim(found->second);
+  const double seconds = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || *end != '\0' || !std::isfinite(seconds) || seconds < 0) return std::nullopt;
+  return seconds;
 }
 
 }  // namespace
 
-DpraStockClient::DpraStockClient(Config config) : config_(std::move(config)) {
-  if (config_.supabase_url.empty()) throw std::invalid_argument("supabase_url is required");
-  if (config_.anon_key.empty()) throw std::invalid_argument("anon_key is required");
-  if (config_.timeout_ms < 1) throw std::invalid_argument("timeout_ms must be positive");
-  while (!config_.supabase_url.empty() && config_.supabase_url.back() == '/') {
-    config_.supabase_url.pop_back();
+std::string url_encode(const std::string& text) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : text) {
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += static_cast<char>(c);
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0xF];
+    }
   }
-  if (!config_.expires_at) config_.expires_at = tokenExpiration(config_.access_token);
+  return out;
 }
 
-DpraStockClient DpraStockClient::signInWithPassword(Config config, const std::string& email,
-                                                     const std::string& password) {
-  if (email.empty()) throw std::invalid_argument("email is required");
-  if (password.empty()) throw std::invalid_argument("password is required");
-  DpraStockClient client(std::move(config));
-  const Json session = client.send("auth/v1/token?grant_type=password", "POST",
-                                   Json{{"email", email}, {"password", password}});
-  client.setSession(session);
-  return client;
+DpraMarket::DpraMarket(Options options) {
+  api_key_ = trim(options.api_key);
+  if (!valid_key(api_key_)) {
+    throw std::invalid_argument(std::string("api_key must be \"dpra_\" followed by 64 lowercase hex digits. ") + KEY_HELP);
+  }
+  base_url_ = trim(options.base_url);
+  while (!base_url_.empty() && base_url_.back() == '/') base_url_.pop_back();
+  if (base_url_.empty()) throw std::invalid_argument("base_url is required: the site's address, such as https://dpra.example.com.");
+  if (options.retries < 0) throw std::invalid_argument("retries must be 0 or more.");
+  lang_ = options.lang.empty() ? "en" : options.lang;
+  retries_ = options.retries;
+  timeout_ = options.timeout;
+  transport_ = options.transport ? std::move(options.transport) : Transport(curl_transport);
+  sleep_ = options.sleep ? std::move(options.sleep) : [](std::chrono::milliseconds ms) { std::this_thread::sleep_for(ms); };
 }
 
-DpraStockClient DpraStockClient::fromEnvironment(HttpTransport transport) {
-  Config config;
-  config.supabase_url = environmentValue("SUPABASE_URL");
-  config.anon_key = environmentValue("SUPABASE_ANON_KEY");
-  config.access_token = environmentValue("DPRA_ACCESS_TOKEN");
-  config.refresh_token = environmentValue("DPRA_REFRESH_TOKEN");
-  config.transport = std::move(transport);
-  if (config.supabase_url.empty() || config.anon_key.empty()) {
-    throw std::invalid_argument("SUPABASE_URL and SUPABASE_ANON_KEY are required");
-  }
-  if (!config.access_token.empty()) return DpraStockClient(std::move(config));
-  const auto email = environmentValue("DPRA_EMAIL");
-  const auto password = environmentValue("DPRA_PASSWORD");
-  if (email.empty() || password.empty()) {
-    throw std::invalid_argument("Set DPRA_ACCESS_TOKEN or both DPRA_EMAIL and DPRA_PASSWORD");
-  }
-  return signInWithPassword(std::move(config), email, password);
+DpraMarket DpraMarket::from_env(Options options) {
+  if (options.api_key.empty()) options.api_key = env("DPRA_API_KEY");
+  if (options.base_url.empty()) options.base_url = env("DPRA_URL");
+  if (options.api_key.empty()) throw std::invalid_argument(std::string("Set DPRA_API_KEY to your API key. ") + KEY_HELP);
+  if (options.base_url.empty()) throw std::invalid_argument("Set DPRA_URL to the site's address, such as https://dpra.example.com.");
+  if ((options.lang.empty() || options.lang == "en") && !env("DPRA_LANG").empty()) options.lang = env("DPRA_LANG");
+  return DpraMarket(std::move(options));
 }
 
-Json DpraStockClient::send(const std::string& path, const std::string& method,
-                           const Json& body) {
-  const bool has_body = !body.is_null();
-  const HttpRequest http_request{config_.supabase_url + "/" + path,
-                                 method,
-                                 has_body ? body.dump() : std::string{},
-                                 config_.timeout_ms,
-                                 config_.anon_key,
-                                 config_.access_token.empty() ? config_.anon_key
-                                                              : config_.access_token};
+// ------------------------------------------------------------------ reads
 
-  HttpResponse response;
-  try {
-    response = config_.transport ? config_.transport(http_request) : curlTransport(http_request);
-  } catch (const DpraStockError&) {
-    throw;
-  } catch (const std::exception& error) {
-    throw DpraStockError("Supabase request failed: " + std::string(error.what()));
+Me DpraMarket::me() { return parse_me(request("GET", "/me")); }
+
+Market DpraMarket::market() { return parse_market(request("GET", "/market", {{"lang", lang_}})); }
+
+std::vector<Company> DpraMarket::companies() { return market().companies; }
+
+Company DpraMarket::company(const std::string& symbol) {
+  return parse_company(request("GET", "/market/" + url_encode(symbol), {{"lang", lang_}}));
+}
+
+History DpraMarket::history(const std::string& symbol, std::optional<int> hours) {
+  std::optional<std::string> h;
+  if (hours) h = std::to_string(*hours);
+  return parse_history(request("GET", "/market/" + url_encode(symbol) + "/history", {{"hours", h}}));
+}
+
+std::vector<NewsItem> DpraMarket::news(const NewsQuery& query) {
+  std::optional<std::string> limit, before;
+  if (query.limit) limit = std::to_string(*query.limit);
+  if (query.before) before = std::to_string(*query.before);
+  const Json answer = request("GET", "/news", {{"symbol", query.symbol}, {"limit", limit}, {"before", before}, {"lang", lang_}});
+  std::vector<NewsItem> items;
+  for (const Json& item : answer["news"].as_array()) items.push_back(parse_news_item(item));
+  return items;
+}
+
+Portfolio DpraMarket::portfolio() { return parse_portfolio(request("GET", "/portfolio")); }
+
+std::vector<Trade> DpraMarket::trades(const TradesQuery& query) {
+  std::optional<std::string> limit, before;
+  if (query.limit) limit = std::to_string(*query.limit);
+  if (query.before) before = std::to_string(*query.before);
+  const Json answer = request("GET", "/trades", {{"limit", limit}, {"before", before}});
+  std::vector<Trade> items;
+  for (const Json& item : answer["trades"].as_array()) items.push_back(parse_trade(item));
+  return items;
+}
+
+std::vector<Leader> DpraMarket::leaderboard(std::optional<int> limit) {
+  std::optional<std::string> l;
+  if (limit) l = std::to_string(*limit);
+  const Json answer = request("GET", "/leaderboard", {{"limit", l}});
+  std::vector<Leader> items;
+  for (const Json& item : answer["leaders"].as_array()) items.push_back(parse_leader(item));
+  return items;
+}
+
+// ----------------------------------------------------------------- orders
+
+OrderResult DpraMarket::buy(const std::string& symbol, long long shares) { return order(symbol, "buy", shares); }
+
+OrderResult DpraMarket::sell(const std::string& symbol, long long shares) { return order(symbol, "sell", shares); }
+
+OrderResult DpraMarket::order(const std::string& symbol, const std::string& side, long long shares) {
+  Json body;
+  body.set("symbol", symbol);
+  body.set("side", side);
+  body.set("shares", shares);
+  return parse_order_result(request("POST", "/orders", {}, body));
+}
+
+// ----------------------------------------------------------------- extras
+
+std::vector<Trade> DpraMarket::all_trades(int page_size) {
+  std::vector<Trade> all;
+  std::optional<long long> before;
+  for (;;) {
+    auto page = trades({page_size, before});
+    all.insert(all.end(), page.begin(), page.end());
+    if (page.empty() || static_cast<int>(page.size()) < page_size) return all;
+    before = page.back().id;
   }
+}
 
-  Json payload = nullptr;
-  if (!response.body.empty()) {
+std::vector<NewsItem> DpraMarket::all_news(std::optional<std::string> symbol, int page_size) {
+  std::vector<NewsItem> all;
+  std::optional<long long> before;
+  for (;;) {
+    auto page = news({symbol, page_size, before});
+    all.insert(all.end(), page.begin(), page.end());
+    if (page.empty() || static_cast<int>(page.size()) < page_size) return all;
+    before = page.back().id;
+  }
+}
+
+std::vector<NewsItem> DpraMarket::news_since(long long id, std::optional<std::string> symbol, int max) {
+  const int page_size = std::clamp(max, 1, 100);
+  std::vector<NewsItem> found;
+  std::optional<long long> before;
+  for (;;) {
+    auto page = news({symbol, page_size, before});
+    for (auto& item : page) {
+      if (item.id <= id || static_cast<int>(found.size()) >= max) {
+        std::reverse(found.begin(), found.end());
+        return found;
+      }
+      found.push_back(std::move(item));
+    }
+    if (page.empty() || static_cast<int>(page.size()) < page_size) break;
+    before = found.back().id;
+  }
+  std::reverse(found.begin(), found.end());
+  return found;
+}
+
+void DpraMarket::wait_for_next_minute(std::chrono::milliseconds margin, StopSignal* stop) {
+  using namespace std::chrono;
+  const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
+  const auto next = (now / minutes(1) + 1) * minutes(1) + margin;
+  const auto wait = duration_cast<milliseconds>(next - now);
+  if (stop != nullptr) stop->wait_for(wait);
+  else std::this_thread::sleep_for(wait);
+}
+
+// --------------------------------------------------------------- requests
+
+Json DpraMarket::request(const std::string& method, const std::string& path,
+                         const std::vector<std::pair<std::string, std::optional<std::string>>>& query,
+                         const std::optional<Json>& body) {
+  HttpRequest req;
+  req.method = method;
+  req.url = base_url_ + "/api/v1" + path;
+  char separator = '?';
+  for (const auto& [name, value] : query) {
+    if (!value) continue;
+    req.url += separator + url_encode(name) + "=" + url_encode(*value);
+    separator = '&';
+  }
+  req.headers["accept"] = "application/json";
+  req.headers["authorization"] = "Bearer " + api_key_;
+  if (body) {
+    req.headers["content-type"] = "application/json";
+    req.body = body->dump();
+  }
+  req.timeout = timeout_;
+  const std::string where = method + " " + path;
+  const bool is_read = method == "GET";
+
+  for (int attempt = 0;; ++attempt) {
+    const bool can_retry = attempt < retries_;
+    const auto backoff = std::chrono::milliseconds(1000LL << std::min(attempt, 20));
+
+    HttpResponse response;
+    try {
+      response = transport_(req);
+    } catch (const std::exception& error) {
+      // No answer: an order may or may not have happened, so it is never sent again.
+      if (is_read && can_retry) {
+        sleep_(backoff);
+        continue;
+      }
+      throw ApiError("network", 0, where + ": no answer from the server (" + error.what() + ").");
+    }
+
+    const int status = response.status;
+    Json payload;
+    bool is_json = true;
     try {
       payload = Json::parse(response.body);
-    } catch (const Json::parse_error&) {
-      payload = response.body;
+    } catch (const JsonError&) {
+      is_json = false;
     }
-  }
-  if (response.status < 200 || response.status >= 300) {
-    throw DpraStockError(errorMessage(payload, response.status_text, response.status),
-                         response.status, jsonStringField(payload, "code"),
-                         jsonStringField(payload, "details"), jsonStringField(payload, "hint"));
-  }
-  return payload;
-}
+    const bool is_object = is_json && payload.is_object();
+    if (status >= 200 && status < 300 && is_object) return payload;
 
-void DpraStockClient::setSession(const Json& session) {
-  if (!session.is_object() || !session.contains("access_token") ||
-      !session["access_token"].is_string() || session["access_token"].get<std::string>().empty()) {
-    throw DpraStockError("Supabase authentication response has no access token");
-  }
-  config_.access_token = session["access_token"].get<std::string>();
-  config_.refresh_token = session.value("refresh_token", std::string{});
-  const auto now = static_cast<std::int64_t>(std::time(nullptr));
-  if (session.contains("expires_at") && session["expires_at"].is_number()) {
-    config_.expires_at = session["expires_at"].get<std::int64_t>();
-  } else {
-    config_.expires_at = now + session.value("expires_in", 3600);
-  }
-  if (session.contains("user") && !session["user"].is_null()) {
-    user_ = session["user"];
-  } else {
-    user_.reset();
-  }
-}
-
-void DpraStockClient::refreshIfNeeded() {
-  if (config_.refresh_token.empty() || !config_.expires_at ||
-      *config_.expires_at > static_cast<std::int64_t>(std::time(nullptr)) + 60) {
-    return;
-  }
-  const Json session =
-      send("auth/v1/token?grant_type=refresh_token", "POST",
-           Json{{"refresh_token", config_.refresh_token}});
-  setSession(session);
-}
-
-Json DpraStockClient::request(const std::string& path, const std::string& method,
-                              const Json& body) {
-  refreshIfNeeded();
-  return send(path, method, body);
-}
-
-Json DpraStockClient::currentUser() {
-  if (user_) return *user_;
-  user_ = request("auth/v1/user");
-  return *user_;
-}
-
-Json DpraStockClient::getCompanies() {
-  return request("rest/v1/market_companies?select=symbol%2Csector%2Cprice%2Clisting_price%2Cvolatility%2Cdepth%2Cposition&order=position.asc");
-}
-
-Json DpraStockClient::getMarketOverview() {
-  return request("rest/v1/rpc/market_overview", "POST", Json::object());
-}
-
-Json DpraStockClient::getMarketHistory(const std::string& symbol, int hours) {
-  const auto company = normalizeSymbol(symbol);
-  if (hours < 1 || hours > kMaxHistoryHours) {
-    throw std::out_of_range("hours must be an integer from 1 to 8784");
-  }
-  return request("rest/v1/rpc/market_history", "POST",
-                 Json{{"company", company}, {"hours", hours}});
-}
-
-Json DpraStockClient::getNews(std::optional<std::string> symbol, int limit) {
-  validateLimit(limit, 100, "limit");
-  std::string query =
-      "select=id%2Ckind%2Csymbol%2Cshock%2Cfair%2Cpublished_at&order=published_at.desc&limit=" +
-      std::to_string(limit);
-  if (symbol) query += "&symbol=eq." + encodeQuery(normalizeSymbol(*symbol));
-  return request("rest/v1/market_news?" + query);
-}
-
-Json DpraStockClient::getAccount() {
-  const Json user = currentUser();
-  if (!user.is_object() || !user.contains("id") || user["id"].is_null()) {
-    throw DpraStockError("Supabase did not return an authenticated user");
-  }
-  const std::string user_id =
-      user["id"].is_string() ? user["id"].get<std::string>() : user["id"].dump();
-  const Json profiles = request("rest/v1/profiles?select=coins&id=eq." +
-                                encodeQuery(user_id) + "&limit=1");
-  const Json holdings = request("rest/v1/market_holdings?select=symbol%2Cshares%2Ccost&order=symbol.asc");
-  if (!profiles.is_array() || profiles.empty()) {
-    throw DpraStockError("No DPRA profile was found for the authenticated user");
-  }
-  Json normalized_holdings = holdings;
-  for (auto& holding : normalized_holdings) {
-    if (holding.contains("cost") && holding["cost"].is_string()) {
-      const auto text = holding["cost"].get<std::string>();
-      std::size_t parsed = 0;
-      const auto cost = std::stod(text, &parsed);
-      if (parsed != text.size()) {
-        throw DpraStockError("Supabase returned an invalid holding cost");
-      }
-      holding["cost"] = cost;
+    const auto retry_after = parse_retry_after(response.headers);
+    std::string code = status == 429 ? "rate_limited" : "failed";
+    if (is_object && payload["error"].is_string()) code = payload["error"].as_string();
+    std::string message;
+    if (is_object && payload["message"].is_string() && !payload["message"].as_string().empty()) {
+      message = payload["message"].as_string();
+    } else {
+      message = where + " answered " + std::to_string(status) + (is_json ? "." : " with a body that is not JSON.");
     }
+
+    // Rate limited: the server refused before doing anything, so even an order is safe to resend.
+    if (status == 429 && can_retry) {
+      sleep_(std::chrono::milliseconds(static_cast<long long>(retry_after.value_or(5.0) * 1000)));
+      continue;
+    }
+    // A server failure: retry reads only. An order may have happened before the failure.
+    const bool server_failed = status == 500 || status == 502 || status == 504 || (!is_object && (status >= 500 || status < 300));
+    if (is_read && can_retry && server_failed) {
+      sleep_(backoff);
+      continue;
+    }
+    throw ApiError(code, status, message, retry_after);
   }
-  return Json{{"user", user},
-              {"coins", profiles[0].value("coins", Json{})},
-              {"holdings", normalized_holdings}};
 }
 
-Json DpraStockClient::getHoldings() {
-  return request("rest/v1/market_holdings?select=symbol%2Cshares%2Ccost&order=symbol.asc");
-}
-
-Json DpraStockClient::getTrades(int limit) {
-  validateLimit(limit, 1000, "limit");
-  return request("rest/v1/market_trades?select=id%2Csymbol%2Cshares%2Ccoins%2Cprice%2Ctraded_at&order=traded_at.desc&limit=" +
-                 std::to_string(limit));
-}
-
-Json DpraStockClient::getLeaderboard(int limit) {
-  validateLimit(limit, 50, "limit");
-  return request("rest/v1/rpc/market_leaderboard", "POST", Json{{"how_many", limit}});
-}
-
-Json DpraStockClient::advanceMarket() {
-  return request("rest/v1/rpc/market_advance", "POST", Json::object());
-}
-
-Json DpraStockClient::buy(const std::string& symbol, int shares) {
-  return trade("market_buy", symbol, shares);
-}
-
-Json DpraStockClient::sell(const std::string& symbol, int shares) {
-  return trade("market_sell", symbol, shares);
-}
-
-Json DpraStockClient::trade(const std::string& operation, const std::string& symbol, int shares) {
-  const auto company = normalizeSymbol(symbol);
-  if (shares < 1) throw std::out_of_range("shares must be a positive integer");
-  const Json result = request("rest/v1/rpc/" + operation, "POST",
-                              Json{{"company", company}, {"shares", shares}});
-  return result.is_array() && !result.empty() ? result[0] : Json(nullptr);
-}
-
-}  // namespace dpra_stock
+}  // namespace dpra

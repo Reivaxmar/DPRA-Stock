@@ -1,4 +1,26 @@
-node_modules/
+# Secrets
 .env
 .env.*
 !.env.example
+
+# TypeScript
+node_modules/
+typescript/dist/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# C++
+/build*/
+cmake-build-*/
+
+# Editors
+.vscode/
+.idea/
+.DS_Store
