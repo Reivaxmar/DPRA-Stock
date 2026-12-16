@@ -1,116 +1,133 @@
-# DPRA Stock SDK
+# DPRA Market SDKs
 
-Client libraries for the DPRA stock-market Supabase API. The repository
-currently provides JavaScript, Python, and C++ clients. Bots run in your own
-process and call the API directly; these SDKs do not run inside the webpage.
+Write bots that trade on the **DPRA stock market**, in **TypeScript/JavaScript**,
+**Python** or **C++**.
 
-## Requirements
+All three SDKs talk to the site's bot API (`/api/v1`) with an API key, and
+work the same way:
 
-- JavaScript: Node.js 20+
-- Python: Python 3.10+ (standard library only)
-- C++: C++17, CMake 3.16+, libcurl, and nlohmann/json 3.2+
-- A Supabase project URL and public anon key for `Miqueler/dpra-webpage`
-- A DPRA user account for account reads and trading
+- **one call per action**: `market.buy("TLSC", 5)`;
+- **types** for every answer;
+- **errors as exceptions**, with a code such as `insufficient_coins`;
+- **safe retries**: they wait out the rate limit and retry failed reads, but
+  **never send an order twice**;
+- **quotes without a request**: what a trade will cost, worked out with the
+  market's own formulas;
+- **a bot loop** that calls your code every minute and survives errors;
+- **no dependencies** (C++ uses libcurl for HTTP, which you can swap out).
 
-The webpage's `0029_stock_market.sql` migration must be installed. It provides
-the Supabase PostgREST RPCs used by these clients. The clients use the public
-anon key and a user's access token; never use a service-role key. Live buy and
-sell calls are real trades, and the clients do not provide paper trading.
+```ts
+import { DpraMarket, affordableShares, runBot } from "dpra-market";
 
-## JavaScript
+const market = DpraMarket.fromEnv(); // DPRA_API_KEY and DPRA_URL
 
-```js
-import { DpraStockClient } from "dpra-stock-sdk";
-
-const client = await DpraStockClient.fromEnvironment();
-const market = await client.getMarketOverview();
-console.log(market);
+await runBot({
+  client: market,
+  async tick(m) {
+    const { companies } = await m.market();
+    const { coins } = await m.portfolio();
+    const tlsc = companies.find((c) => c.symbol === "TLSC")!;
+    if (tlsc.day_ago && tlsc.price < tlsc.day_ago * 0.95) {
+      await m.buy("TLSC", affordableShares(tlsc, coins / 10));
+    }
+  },
+});
 ```
 
-Set `SUPABASE_URL` and `SUPABASE_ANON_KEY`, then either `DPRA_ACCESS_TOKEN`
-(optionally `DPRA_REFRESH_TOKEN`) or both `DPRA_EMAIL` and `DPRA_PASSWORD`.
-The helper does not read `.env` files; use your runtime's environment/secrets
-support. For local development, Node 20 can load a file with
-`cp .env.example .env` followed by `node --env-file=.env your-script.js`. The
-`.env` file is ignored by git.
+## Where to start
 
-## Python
+| You want to… | Read |
+| --- | --- |
+| Write your first bot, step by step | **[The tutorial](docs/tutorial.md)** |
+| Understand keys, limits, and how prices move | [Concepts](docs/concepts.md) |
+| Look up a function | [TypeScript](docs/typescript.md) · [Python](docs/python.md) · [C++](docs/cpp.md) |
+| Handle errors | [Errors and retries](docs/errors.md) |
+| Call the HTTP API yourself | [HTTP API reference](docs/http-api.md) |
+| Copy a working bot | [Examples](docs/examples.md) |
+| Try bots without real coins | [The sandbox](docs/sandbox.md) |
+| Run or write tests | [Testing](docs/testing.md) |
 
-The Python SDK uses only the standard library. From the repository root:
+## Quick start
+
+1. Log in to the site and open **Games → Stock market → Write a bot**
+   (`/games/market/bots`). Make a key; it is shown only once.
+2. Keep it in the environment, never in your code:
+
+   ```sh
+   export DPRA_API_KEY=dpra_...                # your key
+   export DPRA_URL=https://dpra.example.com    # the site, without /api/v1
+   ```
+
+3. Pick a language:
+
+   **TypeScript / JavaScript** (Node 18+, Deno, Bun)
+
+   ```sh
+   cd typescript && npm install && npm run build
+   node examples/market-report.ts              # Node 23.6+; or: npx tsx examples/market-report.ts
+   ```
+
+   **Python** (3.9+, standard library only)
+
+   ```sh
+   pip install ./python
+   python python/examples/market_report.py
+   ```
+
+   **C++** (C++17, CMake 3.16+, libcurl)
+
+   ```sh
+   cmake -S cpp -B build && cmake --build build
+   ./build/market_report
+   ```
+
+No key yet, or want to experiment without spending real coins? Start the
+[sandbox](docs/sandbox.md), a fake market that runs on your machine:
 
 ```sh
-PYTHONPATH=python python - <<'PY'
-from dpra_stock_sdk import DpraStockClient
-
-client = DpraStockClient.from_environment()
-print(client.get_market_overview())
-PY
+node sandbox/server.mjs
+export DPRA_URL=http://localhost:8787 DPRA_API_KEY=dpra_$(printf '1%.0s' {1..64})
 ```
 
-`from_environment()` reads the same `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and
-`DPRA_*` variables as the JavaScript client. It does not load `.env` files.
-See [`examples/python_market.py`](examples/python_market.py) for a runnable
-read-only example.
+## The examples
 
-## C++
+Each language has the same bots, in `typescript/examples`, `python/examples`
+and `cpp/examples`. Bots that trade only print their orders unless you set
+`DPRA_LIVE=1`.
 
-Install CMake, libcurl, and nlohmann/json using your platform's package
-manager. For example, on Debian or Ubuntu:
+| Example | What it does |
+| --- | --- |
+| `market-report` | Prints your account, the day's movers, your portfolio, news and the leaderboard. |
+| `random-trader` | Buys and sells random small amounts every minute, within a spending cap. |
+| `mean-reversion` | Buys the company that has fallen most in a day and sells at +5% / −10%. |
+| `news-trader` | Buys after good news and sells after bad news. (TypeScript, Python) |
+| `discord-news` | Posts each piece of market news to a Discord channel through a webhook. |
+| `discord_bot` | A Discord bot account that announces news and answers `!price`, `!market`, `!news`. (Python) |
 
-```sh
-sudo apt-get install cmake libcurl4-openssl-dev nlohmann-json3-dev
-cmake -S cpp -B build
-cmake --build build
+See [docs/examples.md](docs/examples.md) for how to run each one.
+
+## The repository
+
+```
+typescript/     the npm package dpra-market (src/, tests/, examples/)
+python/         the Python package dpra-market (dpra_market/, tests/, examples/)
+cpp/            the C++ library (include/, src/, tests/, examples/)
+sandbox/        a local fake of the API for trying bots
+testdata/       quote values from the site, shared by all three test suites
+docs/           the documentation and tutorial
+DESC.md         the brief the SDKs follow, with the site's own reference
 ```
 
-The compiled example is read-only:
+## The limits
 
-```sh
-./build/dpra_stock_example
-```
+- **60 requests a minute** per key. The market moves once a minute, so a bot
+  rarely needs more than a few.
+- **5 keys** per citizen. A key is either read-only or can trade.
+- **One purchase can take at most `max_buy` shares** (`floor(liquidity)`).
+  Sales have no limit.
+- Orders are filled at once, at the market price. There are no limit orders,
+  stop losses or short sales yet.
 
-The C++ client reads the same environment variables with
-`DpraStockClient::fromEnvironment()`; it does not load `.env` files. See
-[`examples/cpp_market.cpp`](examples/cpp_market.cpp).
+## License
 
-## Client capabilities
-
-All three clients provide market companies and overview, price history, news,
-the authenticated account and holdings, trades, leaderboard, market advance,
-and buy/sell operations. Authentication supports an existing access token
-(with an optional refresh token) or email/password sign-in. Buy and sell use
-authenticated Supabase RPCs, validate symbols and share counts locally, and
-are never automatically retried. `advanceMarket`/`advance_market` and live
-trading should only be used by authorized accounts.
-
-The Python and C++ clients expose mockable HTTP transports for tests. The
-included tests use mocked responses and do not require a Supabase account.
-
-## Examples
-
-Randomized JavaScript live trading is intentionally opt-in:
-
-```sh
-DPRA_ENABLE_TRADING=true node --env-file=.env examples/random-trader.js
-```
-
-The Discord example is an optional application; install `discord.js` in the
-host project and set `DPRA_DISCORD_TOKEN` plus a comma-separated
-`DPRA_DISCORD_ALLOWED_USERS` allowlist. It provides `!dpra market` and
-`!dpra portfolio`; `!dpra buy <SYMBOL> <SHARES>` and the corresponding sell
-command also require `DPRA_ENABLE_TRADING=true`. Enable Discord's Message
-Content intent for the bot.
-
-## Tests
-
-Run the mock-HTTP tests for each implementation:
-
-```sh
-npm test
-PYTHONPATH=python python -m unittest discover -s python/tests
-cmake -S cpp -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-No Supabase account is needed for these tests.
+[MIT](LICENSE)
