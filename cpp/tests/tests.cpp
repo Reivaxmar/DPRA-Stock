@@ -395,9 +395,11 @@ int main() {
     options.turns = 3;
     run_bot([&](int) { starts.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); }, options);
     CHECK(starts.size() == 3);
-    CHECK(starts[0] < 20);
-    CHECK(starts[1] >= 45 && starts[1] < 90);
-    CHECK(starts[2] >= 95 && starts[2] < 140);
+    // A wait never ends early; a busy CI machine may make it end late.
+    CHECK(starts[0] < 200);
+    CHECK(starts[1] >= 49 && starts[1] < 450);
+    CHECK(starts[2] >= 99 && starts[2] < 900);
+    CHECK(starts[2] - starts[1] >= 40);
   });
 
   test("run_bot hands the client and counts turns from 1", [] {

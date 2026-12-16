@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DpraApiError, DpraMarket, isDpraApiError } from "../src/index.js";
-import { BASE, KEY, client, fakeFetch, json } from "./helpers.js";
+import { BASE, KEY, client, fakeFetch, json, untilTimer } from "./helpers.js";
 
 const COMPANY = {
   symbol: "TLSC",
@@ -158,12 +158,13 @@ describe("errors", () => {
 });
 
 describe("retries", () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
   afterEach(() => vi.useRealTimers());
 
   it("waits for Retry-After on 429, then succeeds", async () => {
     const { fetch, calls } = fakeFetch(json({ error: "rate_limited" }, 429, { "retry-after": "3" }), json({ coins: 1, holdings: [], worth: 1 }));
     const promise = client(fetch).portfolio();
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(2_999);
     expect(calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -175,6 +176,7 @@ describe("retries", () => {
     const order = { symbol: "TLSC", side: "buy", shares: 1, coins: 1, price: 1, balance: 1 };
     const { fetch, calls } = fakeFetch(json({ error: "rate_limited" }, 429), json(order));
     const promise = client(fetch).buy("TLSC", 1);
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(4_999);
     expect(calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -184,10 +186,12 @@ describe("retries", () => {
   it("tries a GET that gets a 500 retries + 1 times, backing off 1 s, 2 s", async () => {
     const { fetch, calls } = fakeFetch(json({ error: "failed" }, 500));
     const promise = client(fetch).me().catch((e: unknown) => e);
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(999);
     expect(calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(calls).toHaveLength(2);
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(2_000);
     expect(calls).toHaveLength(3);
     expect(await promise).toMatchObject({ code: "failed", status: 500 });
@@ -196,6 +200,7 @@ describe("retries", () => {
   it.each([502, 504])("retries a GET on %i with a body that is not JSON", async (status) => {
     const { fetch, calls } = fakeFetch(new Response("gateway", { status }), json({ news: [] }));
     const promise = client(fetch).news();
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(promise).resolves.toEqual([]);
     expect(calls).toHaveLength(2);
@@ -204,6 +209,7 @@ describe("retries", () => {
   it("retries a GET after a network error", async () => {
     const { fetch, calls } = fakeFetch(new TypeError("socket hang up"), json({ leaders: [] }));
     const promise = client(fetch).leaderboard();
+    await untilTimer();
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(promise).resolves.toEqual([]);
     expect(calls).toHaveLength(2);
@@ -271,7 +277,7 @@ describe("extras", () => {
   });
 
   it("waitForNextMinute resolves just after the next minute", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.setSystemTime(new Date("2026-12-16T10:00:42.000Z"));
     let done = false;
     const promise = client(vi.fn()).waitForNextMinute().then(() => (done = true));

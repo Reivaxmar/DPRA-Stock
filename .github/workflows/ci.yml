@@ -8,6 +8,7 @@ jobs:
   typescript:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         node: [18, 20, 22]
     defaults:
@@ -28,8 +29,10 @@ jobs:
           npm run check:dist
 
   python:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 (ubuntu-latest) has no Python 3.9 build; 24.04 still does.
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.9", "3.13"]
     defaults:
@@ -47,6 +50,7 @@ jobs:
   cpp:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:

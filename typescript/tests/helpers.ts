@@ -32,3 +32,14 @@ export function fakeFetch(...replies: Reply[]) {
 export function client(fetch: DpraMarketOptions["fetch"], options: Partial<DpraMarketOptions> = {}) {
   return new DpraMarket({ apiKey: KEY, baseUrl: BASE, fetch, ...options });
 }
+
+/**
+ * Waits, in real time, until the code under test has started a (fake) timer.
+ * Reading a response body takes real event-loop turns on some Node versions,
+ * so a retry's wait can start a little after the request itself.
+ */
+export async function untilTimer(): Promise<void> {
+  for (let i = 0; i < 1_000 && vi.getTimerCount() === 0; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}

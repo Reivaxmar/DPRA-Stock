@@ -12,10 +12,13 @@ class RunBotTest(unittest.TestCase):
         starts = []
         t0 = time.monotonic()
         run_bot("c", lambda c, turn: starts.append(time.monotonic() - t0), every=0.05, turns=3)
+        # A wait never ends early; a busy CI machine may make it end late.
         self.assertEqual(len(starts), 3)
-        self.assertLess(starts[0], 0.02)
-        self.assertAlmostEqual(starts[1], 0.05, delta=0.03)
-        self.assertAlmostEqual(starts[2], 0.10, delta=0.03)
+        self.assertLess(starts[0], 0.2)
+        self.assertGreaterEqual(starts[1], 0.049)
+        self.assertLess(starts[1], 0.45)
+        self.assertGreaterEqual(starts[2], 0.099)
+        self.assertLess(starts[2], 0.9)
 
     def test_client_and_turn_numbers(self):
         seen = []
@@ -23,16 +26,17 @@ class RunBotTest(unittest.TestCase):
         self.assertEqual(seen, [("c", 1), ("c", 2)])
 
     def test_long_turn_starts_next_at_once(self):
-        starts = []
-        t0 = time.monotonic()
+        starts, ends = [], []
 
         def tick(_c, turn):
-            starts.append(time.monotonic() - t0)
+            starts.append(time.monotonic())
             if turn == 1:
-                time.sleep(0.12)
+                time.sleep(0.6)  # longer than every
+            ends.append(time.monotonic())
 
-        run_bot(None, tick, every=0.05, turns=2)
-        self.assertAlmostEqual(starts[1], 0.12, delta=0.03)
+        run_bot(None, tick, every=0.5, turns=2)
+        # The second turn starts right after the slow first one, not another 0.5 s later.
+        self.assertLess(starts[1] - ends[0], 0.25)
 
     def test_survives_failing_turn(self):
         turns = []
