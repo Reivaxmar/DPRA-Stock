@@ -44,12 +44,14 @@ void run_bot(const std::function<void(int turn)>& tick, const BotOptions& option
 
     if (stopped()) return;
     if (options.turns && turn >= *options.turns) return;
-    const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(started + options.every - std::chrono::steady_clock::now());
+    // Round the wait up, never down, so a turn never starts before `every` has passed.
+    const auto next = started + options.every;
+    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - std::chrono::steady_clock::now());
     if (wait.count() > 0) {
       if (options.stop != nullptr) {
         if (options.stop->wait_for(wait)) return;
       } else {
-        std::this_thread::sleep_for(wait);
+        std::this_thread::sleep_until(next);
       }
     }
   }

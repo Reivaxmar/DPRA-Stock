@@ -397,8 +397,8 @@ int main() {
     CHECK(starts.size() == 3);
     // A wait never ends early; a busy CI machine may make it end late.
     CHECK(starts[0] < 200);
-    CHECK(starts[1] >= 49 && starts[1] < 450);
-    CHECK(starts[2] >= 99 && starts[2] < 900);
+    CHECK(starts[1] >= 50 && starts[1] < 450);
+    CHECK(starts[2] >= 100 && starts[2] < 900);
     CHECK(starts[2] - starts[1] >= 40);
   });
 

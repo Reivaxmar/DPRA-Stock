@@ -195,7 +195,7 @@ void DpraMarket::wait_for_next_minute(std::chrono::milliseconds margin, StopSign
   using namespace std::chrono;
   const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
   const auto next = (now / minutes(1) + 1) * minutes(1) + margin;
-  const auto wait = duration_cast<milliseconds>(next - now);
+  const auto wait = ceil<milliseconds>(next - now);
   if (stop != nullptr) stop->wait_for(wait);
   else std::this_thread::sleep_for(wait);
 }
